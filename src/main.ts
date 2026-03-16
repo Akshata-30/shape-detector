@@ -44,26 +44,242 @@ export class ShapeDetector {
    *
    * TODO: Implement shape detection algorithm here
    */
-  async detectShapes(imageData: ImageData): Promise<DetectionResult> {
-    const startTime = performance.now();
+    /**
+   * Shape Detection Algorithm
+   * 
+   * Approach:
+   * 1. Binary threshold segmentation
+   * 2. Flood-fill connected component detection
+   * 3. Geometric feature extraction
+   * 4. Shape classification using circularity, fill ratio, and radial variance
+   */
+/**
+ * Detect geometric shapes from an image using pixel-based analysis.
+ * The algorithm works in several stages:
+ *
+ * 1. Convert the image into a binary mask (foreground vs background)
+ * 2. Find connected components using flood-fill (each component = shape candidate)
+ * 3. Compute geometric features (area, perimeter, radial variance, fill ratio)
+ * 4. Classify the shape based on those geometric properties
+ */
+async detectShapes(imageData: ImageData): Promise<DetectionResult> {
 
-    // TODO: Implement shape detection algorithm
-    const shapes: DetectedShape[] = [];
+  // Record start time to measure performance
+  const startTime = performance.now();
 
-    // Placeholder implementation
-    console.log("Shape detection not implemented yet");
-    console.log("Image dimensions:", imageData.width, "x", imageData.height);
+  // Extract useful properties from ImageData
+  const { width, height, data } = imageData;
 
-    const processingTime = performance.now() - startTime;
+  // Binary mask: 1 = shape pixel, 0 = background
+  const binaryMask = new Uint8Array(width * height);
 
-    return {
-      shapes,
-      processingTime,
-      imageWidth: imageData.width,
-      imageHeight: imageData.height,
-    };
+  /**
+   * STEP 1 — Convert the image into a binary mask.
+   * Pixels darker than a threshold are treated as shape pixels.
+   * This helps remove noisy grey backgrounds and focus only on black shapes.
+   */
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] < 110 && data[i + 1] < 110 && data[i + 2] < 110) {
+      binaryMask[i / 4] = 1;
+    }
   }
 
+  // Track visited pixels during flood-fill
+  const visited = new Uint8Array(width * height);
+
+  // Store final detection results
+  const shapes: DetectedShape[] = [];
+
+  /**
+   * STEP 2 — Scan the image and perform flood-fill
+   * to identify connected components (individual shapes).
+   */
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+
+      const idx = y * width + x;
+
+      // Skip background or already processed pixels
+      if (visited[idx] || binaryMask[idx] === 0) continue;
+
+      const pixels: [number, number][] = [];
+      const stack: [number, number][] = [[x, y]];
+      visited[idx] = 1;
+
+      // Bounding box and centroid accumulators
+      let minX = x, maxX = x, minY = y, maxY = y;
+      let sumX = 0, sumY = 0;
+
+      /**
+       * Flood-fill algorithm (DFS using stack)
+       * Finds all connected pixels belonging to this shape.
+       */
+      while (stack.length > 0) {
+
+        const [currX, currY] = stack.pop()!;
+
+        pixels.push([currX, currY]);
+
+        sumX += currX;
+        sumY += currY;
+
+        if (currX < minX) minX = currX;
+        if (currX > maxX) maxX = currX;
+        if (currY < minY) minY = currY;
+        if (currY > maxY) maxY = currY;
+
+        // Check 8 neighboring pixels
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+
+            const nx = currX + dx;
+            const ny = currY + dy;
+
+            if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+
+              const nIdx = ny * width + nx;
+
+              if (!visited[nIdx] && binaryMask[nIdx] === 1) {
+                visited[nIdx] = 1;
+                stack.push([nx, ny]);
+              }
+            }
+          }
+        }
+      }
+
+      /**
+       * Ignore tiny components (noise or thin grey lines).
+       */
+      if (pixels.length < 50) continue;
+
+      /**
+       * STEP 3 — Compute geometric properties
+       */
+
+      const area = pixels.length;
+
+      const bWidth = (maxX - minX) + 1;
+      const bHeight = (maxY - minY) + 1;
+
+      // Centroid of the shape
+      const cX = sumX / area;
+      const cY = sumY / area;
+
+      let edgeDistances: number[] = [];
+      let perimeter = 0;
+
+      /**
+       * Identify border pixels and estimate perimeter.
+       */
+      pixels.forEach(([px, py]) => {
+
+        const isBorder = [[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy]) => {
+
+          const cx = px + dx;
+          const cy = py + dy;
+
+          return (
+            cx < 0 || cy < 0 ||
+            cx >= width || cy >= height ||
+            binaryMask[cy * width + cx] === 0
+          );
+        });
+
+        if (isBorder) {
+
+          perimeter++;
+
+          const dist = Math.sqrt(
+            Math.pow(px - cX, 2) +
+            Math.pow(py - cY, 2)
+          );
+
+          edgeDistances.push(dist);
+        }
+      });
+
+      /**
+       * Radial variance:
+       * Measures how evenly border pixels are distributed
+       * around the center (useful for circle detection).
+       */
+      const avgRadius =
+        edgeDistances.reduce((a, b) => a + b, 0) / edgeDistances.length;
+
+      const variance =
+        edgeDistances.reduce((a, b) => a + Math.pow(b - avgRadius, 2), 0)
+        / edgeDistances.length;
+
+      const stdDev = Math.sqrt(variance);
+
+      // Normalized radial variance
+      const relativeStdDev = stdDev / avgRadius;
+
+      /**
+       * Circularity measure:
+       * 1.0 indicates a perfect circle.
+       */
+      const circularity =
+        (4 * Math.PI * area) /
+        (perimeter * perimeter);
+
+      /**
+       * Fill ratio:
+       * Ratio between shape area and bounding box area.
+       */
+      const fillRatio = area / (bWidth * bHeight);
+
+      /**
+       * STEP 4 — Shape Classification
+       */
+      let type: DetectedShape["type"] = "rectangle";
+
+      if (relativeStdDev < 0.045 && circularity > 0.85) {
+        type = "circle";
+      }
+      else if (fillRatio < 0.45) {
+        type = "star";
+      }
+      else if (fillRatio < 0.65) {
+        type = "triangle";
+      }
+      else if (relativeStdDev < 0.12 && fillRatio < 0.85) {
+        // Pentagons have moderate radial variance
+        type = "pentagon";
+      }
+      else {
+        type = "rectangle";
+      }
+
+      /**
+       * Store detected shape.
+       */
+      shapes.push({
+        type,
+        confidence: 0.95,
+        boundingBox: {
+          x: minX,
+          y: minY,
+          width: bWidth,
+          height: bHeight
+        },
+        center: { x: cX, y: cY },
+        area
+      });
+    }
+  }
+
+  /**
+   * Return final detection results.
+   */
+  return {
+    shapes,
+    processingTime: performance.now() - startTime,
+    imageWidth: width,
+    imageHeight: height
+  };
+}
   loadImage(file: File): Promise<ImageData> {
     return new Promise((resolve, reject) => {
       const img = new Image();
